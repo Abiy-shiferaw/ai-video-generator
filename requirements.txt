@@ -1,11 +1,30 @@
+# Core web framework
 flask==3.0.2
 flask-cors==4.0.0
 werkzeug==3.0.1
+
+# Video processing
 opencv-python==4.11.0.86
 numpy==2.2.3
 moviepy==1.0.3
+
+# AI / LLM
 openai==1.65.4
+
+# Environment & data
 python-dotenv==1.0.1
-gTTS==2.5.0
+pydantic==2.6.3
 requests==2.32.3
-pydantic==2.6.3 
+
+# TTS — Free-first voice generation
+edge-tts>=6.1.0       # FREE: Microsoft neural TTS (primary, no API key needed)
+gTTS==2.5.0            # FREE: Google TTS fallback
+
+# Optional: Better open-source TTS (install if you have GPU)
+# kokoro>=0.3.0        # FREE: 82M param TTS, Apache 2.0, runs on CPU
+# soundfile>=0.12.0    # Required for Kokoro WAV output
+
+# Optional: AI music generation (requires GPU + ~2GB download)
+# transformers>=4.36.0 # Required for MusicGen
+# torch>=2.0.0         # Required for MusicGen
+# scipy>=1.11.0        # Required for MusicGen audio output

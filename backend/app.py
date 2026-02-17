@@ -69,11 +69,15 @@ os.makedirs('models', exist_ok=True)  # Directory for trained models
 # Initialize OpenAI
 openai.api_key = os.getenv("OPENAI_API_KEY")
 
-# Initialize Eleven Labs API key
-ELEVEN_LABS_API_KEY = os.getenv("ELEVEN_LABS_API_KEY", "sk_66fa7dc6ab476345f1d4b6ebfd7d814f5b53045df4d6e909")
+# Initialize Eleven Labs API key (must be set via environment variable)
+ELEVEN_LABS_API_KEY = os.getenv("ELEVEN_LABS_API_KEY", "")
+if not ELEVEN_LABS_API_KEY:
+    print("WARNING: ELEVEN_LABS_API_KEY not set. Voice features will use Edge TTS (free).")
 
-# Initialize DEEPA API key
-DEEPA_API_KEY = os.getenv("DEEPA_API_KEY", "1a0c4b07-e97f-44f2-b39e-90259c911e09")
+# Initialize DEEPA API key (must be set via environment variable)
+DEEPA_API_KEY = os.getenv("DEEPA_API_KEY", "")
+if not DEEPA_API_KEY:
+    print("WARNING: DEEPA_API_KEY not set. Text-to-video via DEEPA will use free providers.")
 
 # Debug output for API key check
 api_key = os.getenv("OPENAI_API_KEY")
@@ -83,6 +87,54 @@ if api_key:
     print(f"OpenAI API Key loaded: {masked_key}")
 else:
     print("ERROR: OpenAI API Key not found in environment variables!")
+
+# ── JobStatus class (was previously undefined — caused NameError on every request) ──
+class JobStatus:
+    """Tracks the status of a video generation job."""
+    def __init__(self, status="pending", progress=0, result=None, error=None,
+                 estimated_time_remaining=None, started_at=None):
+        self.status = status
+        self.progress = progress
+        self.result = result
+        self.error = error
+        self.estimated_time_remaining = estimated_time_remaining
+        self.started_at = started_at
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def __contains__(self, key):
+        return hasattr(self, key)
+
+    def to_dict(self):
+        return {
+            "status": self.status,
+            "progress": self.progress,
+            "result": self.result,
+            "error": self.error,
+            "estimated_time_remaining": self.estimated_time_remaining,
+        }
+
+
+# ── Import new services ──────────────────────────────────────────────
+from tts_service import TTSService
+from script_engine import ScriptEngine, AD_FRAMEWORKS, PLATFORM_SPECS
+from scene_composer import SceneComposer
+from provider_manager import ProviderManager
+from music_service import MusicService
+
+# Initialize new services
+tts_service = TTSService()
+script_engine = ScriptEngine()
+scene_composer = SceneComposer(output_dir='output')
+provider_manager = ProviderManager()
+music_service = MusicService()
 
 # Initialize dictionaries to track jobs
 job_status = {}
@@ -2674,5 +2726,292 @@ def generate_and_save_image(prompt, size="1024x1024"):
             return placeholder_path
         raise e
 
+# ══════════════════════════════════════════════════════════════════════
+# NEW: Unified Content Generation Pipeline
+# ══════════════════════════════════════════════════════════════════════
+
+@app.route('/api/create-content', methods=['POST'])
+def create_content():
+    """
+    Unified content generation endpoint — the new primary pipeline.
+
+    Accepts:
+        prompt (str): What the video should be about
+        duration (int): Video length in seconds (default 30)
+        framework (str): Ad framework — aida, pas, hook_story_offer, before_after_bridge, explainer
+        platform (str): Target platform — tiktok, youtube_shorts, youtube, instagram_feed, linkedin
+        style (str): Visual style — professional, cinematic, commercial, warm, cool, vibrant
+        brand_name (str): Brand name for the video
+        tagline (str): Brand tagline
+        target_audience (str): Who the ad is for
+        voice_preset (str): Voice type — narrator_male, narrator_female, warm_male, energetic_female, etc.
+        add_voiceover (bool): Whether to add voiceover (default True)
+        add_music (bool): Whether to add background music (default True)
+        voice_file_id (str): ID of uploaded voice file for cloning
+
+    Returns:
+        JSON with job_id to poll for status via /api/status/<job_id>
+    """
+    data = request.json or {}
+
+    prompt = data.get('prompt', '')
+    if not prompt:
+        return jsonify({"success": False, "error": "No prompt provided"}), 400
+
+    duration = int(data.get('duration', 30))
+    platform = data.get('platform', 'tiktok')
+    style = data.get('style', 'professional')
+    framework = data.get('framework', '')
+    brand_name = data.get('brand_name', '')
+    tagline = data.get('tagline', '')
+    target_audience = data.get('target_audience', '')
+    voice_preset = data.get('voice_preset', '')
+    add_voiceover = data.get('add_voiceover', True)
+    add_music = data.get('add_music', True)
+    voice_file_id = data.get('voice_file_id', '')
+
+    # Auto-select framework if not specified
+    if not framework:
+        analyzer = ContentAnalyzer()
+        content_type = analyzer.detect_content_type(prompt)
+        framework = script_engine.auto_select_framework(prompt, content_type.get("primary_type", ""))
+
+    # Generate job ID
+    job_id = str(uuid.uuid4())
+
+    estimated_time = calculate_estimated_time(duration, add_voiceover)
+    job_status[job_id] = JobStatus(
+        status="processing",
+        progress=0,
+        estimated_time_remaining=estimated_time,
+        started_at=time.time(),
+    )
+
+    # Resolve voice file
+    voice_file = None
+    if voice_file_id:
+        voice_files = [f for f in os.listdir('voices') if voice_file_id in f]
+        if voice_files:
+            voice_file = os.path.join('voices', voice_files[0])
+
+    # Start background processing
+    thread = threading.Thread(
+        target=_process_content_pipeline,
+        args=(job_id, prompt, duration, framework, platform, style,
+              brand_name, tagline, target_audience, voice_preset,
+              add_voiceover, add_music, voice_file),
+    )
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({
+        "success": True,
+        "job_id": job_id,
+        "status": "processing",
+        "framework": framework,
+        "platform": platform,
+    }), 200
+
+
+def _process_content_pipeline(
+    job_id, prompt, duration, framework, platform, style,
+    brand_name, tagline, target_audience, voice_preset,
+    add_voiceover, add_music, voice_file
+):
+    """
+    Full content generation pipeline:
+    1. Generate structured script (with ad framework)
+    2. Generate visuals for each scene (free-first provider chain)
+    3. Generate voiceover (Edge TTS free, ElevenLabs if available)
+    4. Generate/select background music
+    5. Compose final video (scene stitching, transitions, audio sync)
+    6. Apply video enhancements (FFmpeg color grading, sharpening)
+    """
+    try:
+        # ── Step 1: Script Generation ─────────────────────────────────
+        job_status[job_id].status = "generating_script"
+        job_status[job_id].progress = 5
+
+        script_result = script_engine.generate_script(
+            prompt=prompt,
+            duration=duration,
+            framework=framework,
+            platform=platform,
+            brand_name=brand_name,
+            tagline=tagline,
+            target_audience=target_audience,
+            style=style,
+        )
+
+        if not script_result.get("success"):
+            job_status[job_id].status = "failed"
+            job_status[job_id].error = f"Script generation failed: {script_result.get('error', 'unknown')}"
+            return
+
+        scenes = script_result.get("scenes", [])
+        full_voiceover = script_result.get("full_voiceover", "")
+        print(f"[Pipeline] Generated script with {len(scenes)} scenes using {framework} framework")
+
+        job_status[job_id].progress = 15
+        job_status[job_id].estimated_time_remaining = update_estimated_time(job_status[job_id], 15)
+
+        # ── Step 2: Generate Visuals ──────────────────────────────────
+        job_status[job_id].status = "generating_visuals"
+
+        scenes = provider_manager.generate_scenes(scenes, style=style)
+
+        job_status[job_id].progress = 50
+        job_status[job_id].estimated_time_remaining = update_estimated_time(job_status[job_id], 50)
+
+        # ── Step 3: Generate Voiceover ────────────────────────────────
+        voiceover_path = None
+        if add_voiceover and full_voiceover:
+            job_status[job_id].status = "generating_voiceover"
+            job_status[job_id].progress = 55
+
+            tts_result = tts_service.generate_speech(
+                text=full_voiceover,
+                style=style,
+                voice_preset=voice_preset,
+                voice_file=voice_file,
+            )
+            if tts_result.get("success"):
+                voiceover_path = tts_result["audio_path"]
+                print(f"[Pipeline] Voiceover generated via {tts_result.get('provider_used', 'unknown')}")
+            else:
+                print(f"[Pipeline] Voiceover failed: {tts_result.get('error')}, continuing without")
+
+        job_status[job_id].progress = 65
+        job_status[job_id].estimated_time_remaining = update_estimated_time(job_status[job_id], 65)
+
+        # ── Step 4: Background Music ──────────────────────────────────
+        music_path = None
+        if add_music:
+            job_status[job_id].status = "generating_music"
+            music_mood = script_result.get("music_suggestion", "upbeat")
+            music_result = music_service.get_music(mood=music_mood, duration=duration)
+            if music_result.get("success"):
+                music_path = music_result["audio_path"]
+                print(f"[Pipeline] Music via {music_result.get('provider_used', 'unknown')}")
+
+        job_status[job_id].progress = 70
+        job_status[job_id].estimated_time_remaining = update_estimated_time(job_status[job_id], 70)
+
+        # ── Step 5: Compose Video ─────────────────────────────────────
+        job_status[job_id].status = "composing_video"
+
+        platform_spec = PLATFORM_SPECS.get(platform, PLATFORM_SPECS["tiktok"])
+        aspect_ratio = platform_spec.get("aspect_ratio", "9:16")
+
+        output_filename = f"content_{job_id}.mp4"
+        compose_result = scene_composer.compose(
+            scenes=scenes,
+            voiceover_path=voiceover_path,
+            music_path=music_path,
+            aspect_ratio=aspect_ratio,
+            output_filename=output_filename,
+        )
+
+        if not compose_result.get("success"):
+            job_status[job_id].status = "failed"
+            job_status[job_id].error = f"Video composition failed: {compose_result.get('error')}"
+            return
+
+        video_path = compose_result["output_path"]
+        job_status[job_id].progress = 85
+        job_status[job_id].estimated_time_remaining = update_estimated_time(job_status[job_id], 85)
+
+        # ── Step 6: Enhance Video ─────────────────────────────────────
+        job_status[job_id].status = "enhancing_video"
+
+        color_mood = script_result.get("color_mood", style)
+        enhanced_path = VideoEnhancer.process_video(
+            input_path=video_path,
+            output_path=video_path.replace(".mp4", "_final.mp4"),
+            apply_smoothing=False,  # Skip smoothing for composed videos (already smooth)
+            style=color_mood,
+            denoise=True,
+            sharpen=True,
+        )
+
+        # Use enhanced version if it exists
+        final_path = enhanced_path if os.path.exists(enhanced_path) else video_path
+
+        job_status[job_id].progress = 95
+
+        # ── Done ──────────────────────────────────────────────────────
+        # Make path relative for frontend
+        relative_path = final_path
+        if final_path.startswith("output/"):
+            relative_path = final_path[len("output/"):]
+
+        job_status[job_id].status = "completed"
+        job_status[job_id].progress = 100
+        job_status[job_id].estimated_time_remaining = 0
+        job_status[job_id].result = {
+            "video_path": relative_path,
+            "script": script_result,
+            "framework_used": framework,
+            "platform": platform,
+            "scenes_count": len(scenes),
+            "voiceover_used": voiceover_path is not None,
+            "music_used": music_path is not None,
+            "duration": compose_result.get("duration", duration),
+            "resolution": compose_result.get("resolution", ""),
+        }
+
+        print(f"[Pipeline] Content generation complete: {final_path}")
+
+    except Exception as e:
+        print(f"[Pipeline] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        job_status[job_id].status = "failed"
+        job_status[job_id].error = str(e)
+
+
+@app.route('/api/frameworks', methods=['GET'])
+def get_frameworks():
+    """List available ad frameworks."""
+    return jsonify({
+        "frameworks": ScriptEngine.get_available_frameworks(),
+        "default": "aida",
+    })
+
+
+@app.route('/api/platforms', methods=['GET'])
+def get_platforms():
+    """List available target platforms."""
+    return jsonify({
+        "platforms": ScriptEngine.get_available_platforms(),
+        "default": "tiktok",
+    })
+
+
+@app.route('/api/voice-presets', methods=['GET'])
+def get_voice_presets():
+    """List available voice presets for Edge TTS."""
+    return jsonify({
+        "presets": TTSService.VOICE_PRESETS,
+        "style_map": TTSService.STYLE_VOICE_MAP,
+    })
+
+
+@app.route('/api/aspect-ratios', methods=['GET'])
+def get_aspect_ratios():
+    """List available aspect ratios."""
+    return jsonify({
+        "aspect_ratios": SceneComposer.get_available_aspect_ratios(),
+    })
+
+
+@app.route('/api/music-moods', methods=['GET'])
+def get_music_moods():
+    """List available music moods."""
+    return jsonify({
+        "moods": MusicService.get_available_moods(),
+    })
+
+
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=8000, debug=True) 
+    app.run(host='0.0.0.0', port=8000, debug=True)
